@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net"
 	"strings"
@@ -85,7 +86,7 @@ func TestSampleConfig(t *testing.T) {
 			{`    # rts_high_after_send = false`, `    rts_high_after_send = false`},
 			{`    # rx_during_tx = false`, `    rx_during_tx = false`},
 		} {
-			require.Truef(t, strings.Contains(serialCfg, pair[0]), "sample.conf missing %q", pair[0])
+			require.Containsf(t, serialCfg, pair[0], "sample.conf missing %q", pair[0])
 			serialCfg = strings.Replace(serialCfg, pair[0], pair[1], 1)
 		}
 
@@ -1059,9 +1060,7 @@ func TestRoundTripWithInputPlugin(t *testing.T) {
 	}
 
 	writeFields := make(map[string]any, len(holdingFields)+2)
-	for k, v := range holdingFields {
-		writeFields[k] = v
-	}
+	maps.Copy(writeFields, holdingFields)
 	writeFields["coil_true"] = true
 	writeFields["coil_false"] = false
 
@@ -1153,9 +1152,7 @@ func (p *tcpProxy) addr() string {
 }
 
 func (p *tcpProxy) startAccept(ln net.Listener) {
-	p.wg.Add(1)
-	go func() {
-		defer p.wg.Done()
+	p.wg.Go(func() {
 		for {
 			cConn, err := ln.Accept()
 			if err != nil {
@@ -1172,16 +1169,15 @@ func (p *tcpProxy) startAccept(ln net.Listener) {
 			p.conns[sConn] = struct{}{}
 			p.mu.Unlock()
 
-			p.wg.Add(2)
-			go p.pipe(cConn, sConn)
-			go p.pipe(sConn, cConn)
+			p.wg.Go(func() { p.pipe(cConn, sConn) })
+			p.wg.Go(func() { p.pipe(sConn, cConn) })
 		}
-	}()
+	})
 }
 
 func (p *tcpProxy) pipe(dst, src net.Conn) {
-	defer p.wg.Done()
-	_, _ = io.Copy(dst, src)
+	_, err := io.Copy(dst, src)
+	_ = err
 	_ = dst.Close()
 	_ = src.Close()
 	p.mu.Lock()

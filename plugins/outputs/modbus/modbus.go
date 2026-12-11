@@ -141,7 +141,7 @@ func (m *Modbus) Init() error {
 }
 
 func (m *Modbus) Connect() error {
-	return m.connect(context.Background())
+	return m.connectWithContext(context.Background())
 }
 
 func (m *Modbus) Close() error {
@@ -160,7 +160,7 @@ func (m *Modbus) Write(metrics []telegraf.Metric) error {
 
 	ctx := context.Background()
 	if !m.isConnected {
-		if err := m.connect(ctx); err != nil {
+		if err := m.connectWithContext(ctx); err != nil {
 			return fmt.Errorf("connecting to %q failed: %w", m.Controller, err)
 		}
 	}
@@ -211,7 +211,7 @@ func (m *Modbus) Write(metrics []telegraf.Metric) error {
 	return nil
 }
 
-func (m *Modbus) connect(ctx context.Context) error {
+func (m *Modbus) connectWithContext(ctx context.Context) error {
 	err := m.handler.Connect(ctx)
 	m.isConnected = err == nil
 	return err
@@ -227,7 +227,9 @@ func (m *Modbus) handleWriteError(ctx context.Context, field string, err error) 
 			m.Log.Debugf("Reconnecting to %s...", m.Controller)
 		}
 		_ = m.Close()
-		_ = m.connect(ctx)
+		if cerr := m.connectWithContext(ctx); cerr != nil && m.Log != nil {
+			m.Log.Debugf("Reconnecting to %s failed: %v", m.Controller, cerr)
+		}
 	}
 	return fmt.Errorf("writing %q to %q failed: %w", field, m.Controller, err)
 }
