@@ -7,9 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"net"
-	"net/url"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -19,6 +16,7 @@ import (
 	"github.com/influxdata/telegraf"
 	"github.com/influxdata/telegraf/config"
 	"github.com/influxdata/telegraf/metric"
+	common "github.com/influxdata/telegraf/plugins/common/modbus"
 	"github.com/influxdata/telegraf/plugins/inputs"
 )
 
@@ -80,13 +78,7 @@ type workarounds struct {
 }
 
 // According to github.com/grid-x/serial
-type rs485Config struct {
-	DelayRtsBeforeSend config.Duration `toml:"delay_rts_before_send"`
-	DelayRtsAfterSend  config.Duration `toml:"delay_rts_after_send"`
-	RtsHighDuringSend  bool            `toml:"rts_high_during_send"`
-	RtsHighAfterSend   bool            `toml:"rts_high_after_send"`
-	RxDuringTx         bool            `toml:"rx_during_tx"`
-}
+type rs485Config = common.RS485Config
 
 type fieldConverterFunc func(bytes []byte) any
 
@@ -243,8 +235,7 @@ func (m *Modbus) Gather(acc telegraf.Accumulator) error {
 		m.Log.Debugf("Reading slave %d for %s...", slaveID, m.Controller)
 		if err := m.readSlaveData(ctx, slaveID, requests); err != nil {
 			acc.AddError(fmt.Errorf("slave %d on controller %q: %w", slaveID, m.Controller, err))
-			var mbErr *mb.Error
-			if !errors.As(err, &mbErr) || mbErr.ExceptionCode != mb.ExceptionCodeServerDeviceBusy {
+			if !common.IsDeviceBusyError(err) {
 				m.Log.Debugf("Reconnecting to %s...", m.Controller)
 				if err := m.disconnect(); err != nil {
 					return fmt.Errorf("disconnecting failed for controller %q: %w", m.Controller, err)
@@ -298,91 +289,23 @@ func (m *Modbus) Gather(acc telegraf.Accumulator) error {
 }
 
 func (m *Modbus) initClient() error {
-	u, err := url.Parse(m.Controller)
+	cfg := common.ConnectionConfig{
+		Controller:       m.Controller,
+		TransmissionMode: m.TransmissionMode,
+		BaudRate:         m.BaudRate,
+		DataBits:         m.DataBits,
+		Parity:           m.Parity,
+		StopBits:         m.StopBits,
+		RS485:            m.RS485,
+		Timeout:          m.Timeout,
+		Retries:          m.Retries,
+		RetriesWaitTime:  m.RetriesWaitTime,
+	}
+	handler, err := cfg.NewHandler(m.Name, m.Log, m.DebugConnection)
 	if err != nil {
 		return err
 	}
-
-	var tracelog mb.Logger
-	if m.Log.Level().Includes(telegraf.Trace) || m.DebugConnection { // for backward compatibility
-		tracelog = m
-	}
-
-	switch u.Scheme {
-	case "tcp":
-		host, port, err := net.SplitHostPort(u.Host)
-		if err != nil {
-			return err
-		}
-		switch m.TransmissionMode {
-		case "", "auto", "TCP":
-			handler := mb.NewTCPClientHandler(host + ":" + port)
-			handler.Timeout = time.Duration(m.Timeout)
-			handler.Dial = (&net.Dialer{Timeout: handler.Timeout}).DialContext
-			handler.Logger = tracelog
-			m.handler = handler
-		case "RTUoverTCP":
-			handler := mb.NewRTUOverTCPClientHandler(host + ":" + port)
-			handler.Timeout = time.Duration(m.Timeout)
-			handler.Dial = (&net.Dialer{Timeout: handler.Timeout}).DialContext
-			handler.Logger = tracelog
-			m.handler = handler
-		case "ASCIIoverTCP":
-			handler := mb.NewASCIIOverTCPClientHandler(host + ":" + port)
-			handler.Timeout = time.Duration(m.Timeout)
-			handler.Dial = (&net.Dialer{Timeout: handler.Timeout}).DialContext
-			handler.Logger = tracelog
-			m.handler = handler
-		default:
-			return fmt.Errorf("invalid transmission mode %q for %q on device %q", m.TransmissionMode, u.Scheme, m.Name)
-		}
-	case "", "file":
-		path := filepath.Join(u.Host, u.Path)
-		if path == "" {
-			return fmt.Errorf("invalid path for controller %q", m.Controller)
-		}
-		switch m.TransmissionMode {
-		case "", "auto", "RTU":
-			handler := mb.NewRTUClientHandler(path)
-			handler.Timeout = time.Duration(m.Timeout)
-			handler.BaudRate = m.BaudRate
-			handler.DataBits = m.DataBits
-			handler.Parity = m.Parity
-			handler.StopBits = m.StopBits
-			handler.Logger = tracelog
-			if m.RS485 != nil {
-				handler.RS485.Enabled = true
-				handler.RS485.DelayRtsBeforeSend = time.Duration(m.RS485.DelayRtsBeforeSend)
-				handler.RS485.DelayRtsAfterSend = time.Duration(m.RS485.DelayRtsAfterSend)
-				handler.RS485.RtsHighDuringSend = m.RS485.RtsHighDuringSend
-				handler.RS485.RtsHighAfterSend = m.RS485.RtsHighAfterSend
-				handler.RS485.RxDuringTx = m.RS485.RxDuringTx
-			}
-			m.handler = handler
-		case "ASCII":
-			handler := mb.NewASCIIClientHandler(path)
-			handler.Timeout = time.Duration(m.Timeout)
-			handler.BaudRate = m.BaudRate
-			handler.DataBits = m.DataBits
-			handler.Parity = m.Parity
-			handler.StopBits = m.StopBits
-			handler.Logger = tracelog
-			if m.RS485 != nil {
-				handler.RS485.Enabled = true
-				handler.RS485.DelayRtsBeforeSend = time.Duration(m.RS485.DelayRtsBeforeSend)
-				handler.RS485.DelayRtsAfterSend = time.Duration(m.RS485.DelayRtsAfterSend)
-				handler.RS485.RtsHighDuringSend = m.RS485.RtsHighDuringSend
-				handler.RS485.RtsHighAfterSend = m.RS485.RtsHighAfterSend
-				handler.RS485.RxDuringTx = m.RS485.RxDuringTx
-			}
-			m.handler = handler
-		default:
-			return fmt.Errorf("invalid transmission mode %q for %q on device %q", m.TransmissionMode, u.Scheme, m.Name)
-		}
-	default:
-		return fmt.Errorf("invalid controller %q", m.Controller)
-	}
-
+	m.handler = handler
 	m.client = mb.NewClient(m.handler)
 	m.isConnected = false
 
@@ -409,24 +332,9 @@ func (m *Modbus) disconnect() error {
 func (m *Modbus) readSlaveData(ctx context.Context, slaveID byte, requests requestSet) error {
 	m.handler.SetSlave(slaveID)
 
-	for retry := 0; retry < m.Retries; retry++ {
-		err := m.gatherFields(ctx, requests)
-		if err == nil {
-			// Reading was successful
-			return nil
-		}
-
-		// Exit in case a non-recoverable error occurred
-		var mbErr *mb.Error
-		if !errors.As(err, &mbErr) || mbErr.ExceptionCode != mb.ExceptionCodeServerDeviceBusy {
-			return err
-		}
-
-		// Wait some time and try again reading the slave.
-		m.Log.Infof("Device busy! Retrying %d more time(s) on controller %q...", m.Retries-retry, m.Controller)
-		time.Sleep(time.Duration(m.RetriesWaitTime))
-	}
-	return m.gatherFields(ctx, requests)
+	return common.ExecuteWithRetry(m.Retries, time.Duration(m.RetriesWaitTime), m.Controller, m.Log, func() error {
+		return m.gatherFields(ctx, requests)
+	})
 }
 
 func (m *Modbus) gatherFields(ctx context.Context, requests requestSet) error {
@@ -567,11 +475,6 @@ func collectFields(grouper *metric.SeriesGrouper, timestamp time.Time, tags map[
 			grouper.Add(measurement, ftags, timestamp, field.name, field.value)
 		}
 	}
-}
-
-// Printf implements the logger interface of the modbus client
-func (m *Modbus) Printf(format string, v ...any) {
-	m.Log.Tracef(format, v...)
 }
 
 // Add this plugin to telegraf
